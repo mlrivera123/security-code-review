@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Task Search - TaskManager Pro</title>
+</head>
+<body>
+    <h1>Search Tasks</h1>
+    <form method="GET" action="/tasks/search">
+        <input type="text" name="q" placeholder="Search tasks..." value="{{ query }}">
+        <button type="submit">Search</button>
+    </form>
+
+    {% if query %}
+        <h2>Results for: {{ query | safe }}</h2>
+    {% endif %}
+
+    {% if tasks %}
+        <table>
+            <tr><th>ID</th><th>Title</th><th>Status</th><th>Priority</th></tr>
+            {% for task in tasks %}
+            <tr>
+                <td>{{ task.id }}</td>
+                <td>{{ task.title }}</td>
+                <td>{{ task.status }}</td>
+                <td>{{ task.priority }}</td>
+            </tr>
+            {% endfor %}
+        </table>
+    {% elif query %}
+        <p>No tasks found.</p>
+    {% endif %}
+</body>
+</html>
