@@ -1,15 +1,37 @@
 import os
+import ipaddress
+import re
+import socket
 import subprocess
+from urllib.parse import urlparse
+
 import requests
 import yaml
 from lxml import etree
 from flask import request
 
 
+ALLOWED_EXTENSIONS = {
+    'gif', 'jpeg', 'jpg', 'pdf', 'png', 'txt'
+}
+
+HOSTNAME_PATTERN = re.compile(
+    r'^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+)
+
+
+def is_valid_hostname(hostname):
+    if not hostname or len(hostname) > 253:
+        return False
+    return bool(HOSTNAME_PATTERN.fullmatch(hostname))
+
+
 def ping_host(hostname):
+    if not is_valid_hostname(hostname):
+        raise ValueError('Invalid host name')
+
     result = subprocess.run(
-        'ping -c 1 ' + hostname,
-        shell=True,
+        ['ping', '-c', '1', hostname],
         capture_output=True,
         text=True,
         timeout=5
@@ -19,7 +41,26 @@ def ping_host(hostname):
 
 def fetch_url(url):
     try:
-        response = requests.get(url, timeout=10)
+        parsed = urlparse(url)
+        if parsed.scheme not in {'http', 'https'} or not parsed.hostname:
+            return {'error': 'Only http and https URLs are allowed'}
+
+        try:
+            resolved_ips = {
+                ipaddress.ip_address(info[4][0])
+                for info in socket.getaddrinfo(parsed.hostname, parsed.port or None, type=socket.SOCK_STREAM)
+            }
+        except socket.gaierror:
+            return {'error': 'Unable to resolve host'}
+
+        for resolved_ip in resolved_ips:
+            if (
+                resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_link_local or
+                resolved_ip.is_multicast or resolved_ip.is_reserved or resolved_ip.is_unspecified
+            ):
+                return {'error': 'URL host is not allowed'}
+
+        response = requests.get(url, timeout=10, allow_redirects=False)
         return {
             'status': response.status_code,
             'headers': dict(response.headers),
@@ -30,7 +71,7 @@ def fetch_url(url):
 
 
 def parse_xml_import(xml_string):
-    parser = etree.XMLParser(resolve_entities=True)
+    parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True)
     tree = etree.fromstring(xml_string.encode(), parser)
 
     items = []
@@ -65,4 +106,8 @@ def generate_report(tasks, format_type='text'):
 
 
 def allowed_file(filename):
-    return '.' in filename
+    if not filename or '.' not in filename:
+        return False
+
+    extension = filename.rsplit('.', 1)[1].lower()
+    return extension in ALLOWED_EXTENSIONS

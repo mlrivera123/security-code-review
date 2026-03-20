@@ -1,14 +1,20 @@
 import os
+import secrets
+import uuid
+from datetime import datetime
+from urllib.parse import urlsplit
 from flask import (
     Flask, request, jsonify, session, redirect,
-    url_for, render_template, send_file, make_response
+    url_for, render_template, make_response, send_from_directory
 )
 from flask_login import LoginManager
+from werkzeug.utils import safe_join, secure_filename
 from models import db, User, Task, Comment, AuditLog
 from auth import (
     login_required, admin_required, api_key_required,
     hash_password, check_password, generate_reset_token,
-    generate_api_key, save_user_session, load_user_session, log_action
+    is_legacy_password_hash,
+    generate_api_key, save_user_session, log_action
 )
 from utils import (
     ping_host, fetch_url, parse_xml_import,
@@ -23,12 +29,76 @@ db.init_app(app)
 login_manager = LoginManager(app)
 
 with app.app_context():
+    os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
     db.create_all()
 
 
 @login_manager.user_loader
 def load_user(user_id):
     return User.query.get(int(user_id))
+
+
+def get_csrf_token():
+    token = session.get('csrf_token')
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session['csrf_token'] = token
+    return token
+
+
+def is_safe_redirect_target(target):
+    parts = urlsplit(target)
+    return bool(target) and not parts.scheme and not parts.netloc and target.startswith('/') and not target.startswith('//')
+
+
+def serialize_record(record, exclude=None):
+    exclude = exclude or set()
+    serialized = {}
+
+    for column in record.__table__.columns:
+        if column.name in exclude:
+            continue
+
+        value = getattr(record, column.name)
+        if isinstance(value, datetime):
+            value = value.isoformat()
+        serialized[column.name] = value
+
+    return serialized
+
+
+def user_can_access_task(task):
+    current_user_id = session.get('user_id')
+    current_role = session.get('role')
+    return current_role == 'admin' or task.created_by == current_user_id or task.assigned_to == current_user_id
+
+
+@app.context_processor
+def inject_csrf_token():
+    return {'csrf_token': get_csrf_token}
+
+
+@app.before_request
+def protect_against_csrf():
+    if request.method not in {'POST', 'PUT', 'PATCH', 'DELETE'}:
+        return None
+
+    if 'user_id' not in session:
+        return None
+
+    expected_token = get_csrf_token()
+    provided_token = request.headers.get('X-CSRF-Token')
+
+    if not provided_token and request.content_type and 'multipart/form-data' in request.content_type:
+        provided_token = request.form.get('csrf_token')
+
+    if not provided_token and request.form:
+        provided_token = request.form.get('csrf_token')
+
+    if not provided_token or not secrets.compare_digest(provided_token, expected_token):
+        return jsonify({'error': 'CSRF validation failed'}), 403
+
+    return None
 
 
 # ─── Authentication ──────────────────────────────────────────
@@ -59,7 +129,7 @@ def register():
 
     return jsonify({
         'message': 'Registration successful',
-        'user': {'id': user.id, 'username': user.username, 'api_key': user.api_key}
+        'user': {'id': user.id, 'username': user.username}
     }), 201
 
 
@@ -69,15 +139,15 @@ def login():
     email = data.get('email')
     password = data.get('password')
 
-    query = f"SELECT * FROM users WHERE email = '{email}' AND password = '{hash_password(password)}'"
-    result = db.session.execute(db.text(query))
-    user_row = result.fetchone()
+    user = User.query.filter_by(email=email).first()
 
-    if not user_row:
+    if not user or not check_password(user.password, password):
         log_action('login_failed', None, email, 'Invalid credentials', get_client_ip())
         return jsonify({'error': 'Invalid credentials'}), 401
 
-    user = User.query.get(user_row[0])
+    if is_legacy_password_hash(user.password):
+        user.password = hash_password(password)
+        db.session.commit()
 
     if not user.is_active:
         return jsonify({'error': 'Account disabled'}), 403
@@ -95,7 +165,8 @@ def login():
 
     return jsonify({
         'message': 'Login successful',
-        'user': {'id': user.id, 'username': user.username, 'role': user.role}
+        'user': {'id': user.id, 'username': user.username, 'role': user.role},
+        'csrf_token': get_csrf_token()
     })
 
 
@@ -103,6 +174,12 @@ def login():
 def logout():
     session.clear()
     return jsonify({'message': 'Logged out'})
+
+
+@app.route('/auth/csrf-token', methods=['GET'])
+@login_required
+def csrf_token():
+    return jsonify({'csrf_token': get_csrf_token()})
 
 
 @app.route('/auth/password-reset', methods=['POST'])
@@ -154,18 +231,31 @@ def view_profile(user_id):
 @login_required
 def update_profile(user_id):
     user = User.query.get_or_404(user_id)
+    current_user_id = session.get('user_id')
+    current_role = session.get('role')
+
+    if current_user_id != user_id and current_role != 'admin':
+        return jsonify({'error': 'Forbidden'}), 403
+
     updates = request.form.to_dict()
+    allowed_updates = {'username', 'email', 'bio', 'preferences'}
 
     for key, value in updates.items():
-        if hasattr(user, key):
+        if key in allowed_updates:
             setattr(user, key, value)
 
     if 'profile_picture' in request.files:
         pic = request.files['profile_picture']
         if pic.filename and allowed_file(pic.filename):
-            filename = pic.filename
-            pic.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
-            user.profile_picture = filename
+            original_name = secure_filename(pic.filename)
+            if not original_name or '.' not in original_name:
+                return jsonify({'error': 'Invalid filename'}), 400
+            extension = original_name.rsplit('.', 1)[1].lower()
+            stored_name = f"profile_{user.id}_{uuid.uuid4().hex}.{extension}"
+            pic.save(os.path.join(app.config['UPLOAD_FOLDER'], stored_name))
+            user.profile_picture = stored_name
+        elif pic.filename:
+            return jsonify({'error': 'File type not allowed'}), 400
 
     db.session.commit()
     log_action('profile_update', session['user_id'], f'user:{user_id}', 'Profile updated', get_client_ip())
@@ -182,8 +272,7 @@ def list_users():
             'id': u.id,
             'username': u.username,
             'email': u.email,
-            'role': u.role,
-            'api_key': u.api_key
+            'role': u.role
         } for u in users]
     })
 
@@ -243,6 +332,9 @@ def create_task():
 @login_required
 def update_task(task_id):
     task = Task.query.get_or_404(task_id)
+    if not user_can_access_task(task):
+        return jsonify({'error': 'Forbidden'}), 403
+
     data = request.get_json()
 
     for key, value in data.items():
@@ -257,6 +349,9 @@ def update_task(task_id):
 @login_required
 def add_comment(task_id):
     task = Task.query.get_or_404(task_id)
+    if not user_can_access_task(task):
+        return jsonify({'error': 'Forbidden'}), 403
+
     data = request.get_json()
 
     comment = Comment(
@@ -283,7 +378,11 @@ def upload_file():
         return jsonify({'error': 'No file selected'}), 400
 
     if allowed_file(file.filename):
-        filename = file.filename
+        original_name = secure_filename(file.filename)
+        if not original_name or '.' not in original_name:
+            return jsonify({'error': 'Invalid filename'}), 400
+        extension = original_name.rsplit('.', 1)[1].lower()
+        filename = f"upload_{uuid.uuid4().hex}.{extension}"
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         file.save(filepath)
 
@@ -297,30 +396,32 @@ def upload_file():
 @app.route('/files/download/<path:filename>', methods=['GET'])
 @login_required
 def download_file(filename):
-    filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+    if filename != os.path.basename(filename):
+        return jsonify({'error': 'Invalid file path'}), 400
+
+    filepath = safe_join(app.config['UPLOAD_FOLDER'], filename)
+    if not filepath:
+        return jsonify({'error': 'Invalid file path'}), 400
+
     if not os.path.exists(filepath):
         return jsonify({'error': 'File not found'}), 404
 
-    return send_file(filepath, as_attachment=True)
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, as_attachment=True)
 
 
 # ─── Admin ───────────────────────────────────────────────────
 
 @app.route('/admin/users', methods=['GET'])
-@login_required
+@admin_required
 def admin_list_users():
     users = User.query.all()
     return jsonify({
-        'users': [{
-            'id': u.id, 'username': u.username, 'email': u.email,
-            'role': u.role, 'is_active': u.is_active,
-            'password': u.password, 'api_key': u.api_key
-        } for u in users]
+        'users': [serialize_record(u, exclude={'password', 'api_key', 'reset_token'}) for u in users]
     })
 
 
 @app.route('/admin/users/<int:user_id>', methods=['DELETE'])
-@login_required
+@admin_required
 def admin_delete_user(user_id):
     user = User.query.get_or_404(user_id)
     db.session.delete(user)
@@ -349,9 +450,18 @@ def admin_export():
     export_format = request.args.get('format', 'json')
     table = request.args.get('table', 'tasks')
 
-    query = f"SELECT * FROM {table}"
-    result = db.session.execute(db.text(query))
-    rows = [dict(row._mapping) for row in result]
+    allowed_exports = {
+        'tasks': (Task, set()),
+        'users': (User, {'password', 'api_key', 'reset_token'}),
+        'comments': (Comment, set()),
+        'audit_logs': (AuditLog, set())
+    }
+
+    if table not in allowed_exports:
+        return jsonify({'error': 'Table not allowed'}), 400
+
+    model, excluded_fields = allowed_exports[table]
+    rows = [serialize_record(record, exclude=excluded_fields) for record in model.query.all()]
 
     return jsonify({'data': rows, 'count': len(rows)})
 
@@ -366,7 +476,11 @@ def tool_ping():
     if not hostname:
         return jsonify({'error': 'Host required'}), 400
 
-    output = ping_host(hostname)
+    try:
+        output = ping_host(hostname)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+
     return jsonify({'result': output})
 
 
@@ -426,20 +540,14 @@ def import_yaml():
 @app.route('/api/render-template', methods=['POST'])
 @login_required
 def render_custom_template():
-    data = request.get_json()
-    template_string = data.get('template', '')
-
-    from jinja2 import Environment
-    env = Environment()
-    tmpl = env.from_string(template_string)
-    rendered = tmpl.render(user=load_user_session())
-
-    return jsonify({'rendered': rendered})
+    return jsonify({'error': 'Custom template rendering is disabled'}), 403
 
 
 @app.route('/auth/callback', methods=['GET'])
 def auth_callback():
     next_url = request.args.get('next', '/')
+    if not is_safe_redirect_target(next_url):
+        next_url = '/'
     return redirect(next_url)
 
 
@@ -447,24 +555,18 @@ def auth_callback():
 def health_check():
     return jsonify({
         'status': 'ok',
-        'version': '2.1.0',
-        'debug': app.debug,
-        'database': str(app.config['SQLALCHEMY_DATABASE_URI'])
+        'version': '2.1.0'
     })
 
 
 @app.errorhandler(500)
 def internal_error(error):
+    app.logger.exception('Unhandled application error: %s', error)
     response = make_response(jsonify({
-        'error': 'Internal server error',
-        'details': str(error),
-        'debug_info': {
-            'secret_key': app.config['SECRET_KEY'][:8] + '...',
-            'database': str(app.config['SQLALCHEMY_DATABASE_URI'])
-        } if app.debug else None
+        'error': 'Internal server error'
     }), 500)
     return response
 
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=app.config.get('DEBUG', False))

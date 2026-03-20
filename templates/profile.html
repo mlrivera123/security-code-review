@@ -8,12 +8,13 @@
     <div class="profile-info">
         <p><strong>Email:</strong> {{ user.email }}</p>
         <p><strong>Role:</strong> {{ user.role }}</p>
-        <p><strong>Bio:</strong> {{ user.bio | safe }}</p>
+        <p><strong>Bio:</strong> {{ user.bio }}</p>
         <p><strong>Member since:</strong> {{ user.created_at }}</p>
     </div>
 
     {% if editable %}
     <form method="POST" action="/profile/{{ user.id }}" enctype="multipart/form-data">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <label>Bio:</label>
         <textarea name="bio">{{ user.bio or '' }}</textarea>
         <label>Profile Picture:</label>

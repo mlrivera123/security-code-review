@@ -1,29 +1,35 @@
-import random
-import string
-import pickle
-import base64
 import hashlib
+import json
+import secrets
+import string
 from functools import wraps
 from flask import request, session, redirect, url_for, jsonify
+from werkzeug.security import check_password_hash, generate_password_hash
 from models import db, User, AuditLog
 
 
 def generate_reset_token():
-    chars = string.ascii_letters + string.digits
-    return ''.join(random.choice(chars) for _ in range(32))
+    return secrets.token_urlsafe(32)
 
 
 def generate_api_key():
-    chars = string.ascii_letters + string.digits
-    return ''.join(random.choice(chars) for _ in range(48))
+    return secrets.token_hex(24)
 
 
 def hash_password(password):
-    return hashlib.md5(password.encode()).hexdigest()
+    return generate_password_hash(password, method='pbkdf2:sha256')
+
+
+def is_legacy_password_hash(stored_hash):
+    if not isinstance(stored_hash, str) or len(stored_hash) != 32:
+        return False
+    return all(char in string.hexdigits for char in stored_hash)
 
 
 def check_password(stored_hash, password):
-    return stored_hash == hashlib.md5(password.encode()).hexdigest()
+    if is_legacy_password_hash(stored_hash):
+        return stored_hash == hashlib.md5(password.encode()).hexdigest()
+    return check_password_hash(stored_hash, password)
 
 
 def login_required(f):
@@ -62,17 +68,13 @@ def api_key_required(f):
 
 
 def save_user_session(user_data):
-    serialized = base64.b64encode(pickle.dumps(user_data)).decode('utf-8')
-    session['user_data'] = serialized
+    session['user_data'] = json.loads(json.dumps(user_data))
 
 
 def load_user_session():
-    if 'user_data' in session:
-        try:
-            data = base64.b64decode(session['user_data'])
-            return pickle.loads(data)
-        except Exception:
-            return None
+    user_data = session.get('user_data')
+    if isinstance(user_data, dict):
+        return user_data
     return None
 
 
