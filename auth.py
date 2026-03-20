@@ -1,7 +1,5 @@
 import random
 import string
-import pickle
-import base64
 import hashlib
 from functools import wraps
 from flask import request, session, redirect, url_for, jsonify
@@ -61,18 +59,40 @@ def api_key_required(f):
     return decorated
 
 
+# ─── SECURITY: Session Data Serialization ────────────────────────────────────
+#
+# [C-04 FIX] The previous implementation pickled a dict into the Flask session
+# cookie on login, then called pickle.loads() on whatever came back from the
+# client on every subsequent request that touched load_user_session().
+#
+# Why that was catastrophic: Flask's `session` is a *client-side* signed
+# cookie. The signature prevents tampering *only* as long as SECRET_KEY stays
+# secret — and this app leaked it through at least four independent channels
+# (hardcoded config, path-traversal download, XXE file read, /api/health).
+# Once an attacker has the key they can sign a cookie whose `user_data` field
+# is a base64'd pickle payload with a __reduce__ gadget, and pickle.loads()
+# executes it unconditionally. That is textbook CWE-502 remote code execution.
+#
+# The fix is to never let pickle anywhere near data that has crossed a trust
+# boundary. We store a plain dict directly in the session; Flask's own
+# TaggedJSONSerializer handles JSON-safe round-tripping for us. Any legacy
+# cookie carrying the old base64-pickle string will now fail the isinstance
+# check and be treated as absent — the user simply re-authenticates.
+#
 def save_user_session(user_data):
-    serialized = base64.b64encode(pickle.dumps(user_data)).decode('utf-8')
-    session['user_data'] = serialized
+    if not isinstance(user_data, dict):
+        raise TypeError("user_data must be a plain dict")
+    # Shallow-copy to a fresh dict so we never accidentally store live ORM
+    # objects (which are neither JSON-serializable nor safe to cache).
+    session['user_data'] = dict(user_data)
 
 
 def load_user_session():
-    if 'user_data' in session:
-        try:
-            data = base64.b64decode(session['user_data'])
-            return pickle.loads(data)
-        except Exception:
-            return None
+    data = session.get('user_data')
+    # Reject anything that is not a dict. Old pickled payloads were stored as
+    # base64 strings and will be silently dropped here — fail closed.
+    if isinstance(data, dict):
+        return data
     return None
 
 
